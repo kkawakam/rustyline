@@ -1,4 +1,7 @@
 //! Bindings from keys to command for Emacs and Vi modes
+#[cfg(feature = "custom-bindings")]
+use std::collections::VecDeque;
+
 use log::debug;
 
 use super::Result;
@@ -358,6 +361,8 @@ pub struct InputState<'b> {
     num_args: i16,
     last_cmd: Cmd,                        // vi only
     last_char_search: Option<CharSearch>, // vi only
+    #[cfg(feature = "custom-bindings")]
+    macro_queue: VecDeque<Cmd>,
 }
 
 /// Provide indirect mutation to user input.
@@ -413,6 +418,8 @@ impl<'b> InputState<'b> {
             num_args: 0,
             last_cmd: Cmd::Noop,
             last_char_search: None,
+            #[cfg(feature = "custom-bindings")]
+            macro_queue: VecDeque::new(),
         }
     }
 
@@ -434,6 +441,10 @@ impl<'b> InputState<'b> {
         single_esc_abort: bool,
         ignore_external_print: bool,
     ) -> Result<Cmd> {
+        #[cfg(feature = "custom-bindings")]
+        if let Some(cmd) = self.macro_queue.pop_front() {
+            return Ok(cmd);
+        }
         let single_esc_abort = self.single_esc_abort(single_esc_abort);
         let key;
         if ignore_external_print {
@@ -1139,7 +1150,7 @@ impl InputState<'_> {
     /// Application customized binding
     #[allow(unused_variables)]
     fn custom_binding(
-        &self,
+        &mut self,
         wrt: &dyn Refresher,
         evt: &Event,
         n: RepeatCount,
@@ -1156,6 +1167,12 @@ impl InputState<'_> {
                             let ctx = EventContext::new(self, wrt);
                             handler.handle(evt, n, positive, &ctx)
                         }
+                        EventHandler::Macro(cmds) => {
+                            let mut iter = cmds.iter().cloned();
+                            let first = iter.next();
+                            self.macro_queue.extend(iter);
+                            first
+                        }
                     }
                 } else {
                     None
@@ -1167,7 +1184,7 @@ impl InputState<'_> {
 
     #[allow(unused_variables)]
     fn custom_seq_binding<R: RawReader>(
-        &self,
+        &mut self,
         rdr: &mut R,
         wrt: &dyn Refresher,
         evt: &mut Event,
@@ -1190,6 +1207,12 @@ impl InputState<'_> {
                             EventHandler::Conditional(handler) => {
                                 let ctx = EventContext::new(self, wrt);
                                 handler.handle(evt, n, positive, &ctx)
+                            }
+                            EventHandler::Macro(cmds) => {
+                                let mut iter = cmds.iter().cloned();
+                                let first = iter.next();
+                                self.macro_queue.extend(iter);
+                                first
                             }
                         };
                         if cmd.is_some() {

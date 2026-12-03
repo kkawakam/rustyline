@@ -112,7 +112,8 @@ For all modes:
 | Ctrl-A, Home      | Move cursor to the beginning of line                                                             |
 | Ctrl-B, Left      | Move cursor one character left                                                                   |
 | Ctrl-E, End       | Move cursor to end of line                                                                       |
-| Ctrl-F, Right     | Move cursor one character right (or complete hint if cursor is at the end of line)               |
+| Ctrl-F.           | Move cursor one character right                                                                  |
+| Right             | Move cursor one character right (or complete hint if cursor is at the end of line)               |
 | Ctrl-H, Backspace | Delete character before cursor                                                                   |
 | Shift-Tab         | Previous completion                                                                              |
 | Ctrl-I, Tab       | Next completion                                                                                  |

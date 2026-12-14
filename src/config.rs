@@ -44,6 +44,9 @@ pub struct Config {
     enable_bracketed_paste: bool,
     /// Synchronized output on unix platform
     enable_synchronized_output: bool,
+    /// CSI-u / Kitty keyboard protocol (disambiguate escape codes) on unix
+    /// platform
+    enable_csi_u: bool,
     /// Whether to disable or not the signals in termios
     enable_signals: bool,
 }
@@ -233,6 +236,23 @@ impl Config {
         self.enable_synchronized_output
     }
 
+    /// CSI-u / Kitty keyboard protocol (disambiguate escape codes) on unix
+    /// platform
+    ///
+    /// When enabled, pushes Kitty keyboard protocol flag `1` (`\x1b[>1u`) on
+    /// entering raw mode and pops it (`\x1b[<u`) on exit, allowing modified
+    /// keys such as `Shift+Enter` or `Ctrl+Enter` to be distinguished from
+    /// plain `Enter` on supporting terminals.
+    ///
+    /// CSI-u and xterm `modifyOtherKeys` input sequences are always decoded
+    /// regardless of this setting.
+    ///
+    /// By default, it's disabled.
+    #[must_use]
+    pub fn enable_csi_u(&self) -> bool {
+        self.enable_csi_u
+    }
+
     /// Enable or disable signals in termios
     ///
     /// By default, it's disabled.
@@ -267,6 +287,7 @@ impl Default for Config {
             check_cursor_position: false,
             enable_bracketed_paste: true,
             enable_synchronized_output: true,
+            enable_csi_u: false,
             enable_signals: false,
         }
     }
@@ -525,6 +546,16 @@ impl Builder {
         self
     }
 
+    /// Enable or disable CSI-u / Kitty keyboard protocol (disambiguate escape
+    /// codes) on unix platform
+    ///
+    /// By default, it's disabled.
+    #[must_use]
+    pub fn csi_u(mut self, enabled: bool) -> Self {
+        self.enable_csi_u(enabled);
+        self
+    }
+
     /// Enable or disable signals in termios
     ///
     /// By default, it's disabled.
@@ -669,6 +700,14 @@ pub trait Configurer {
     /// By default, it's enabled.
     fn enable_synchronized_output(&mut self, enabled: bool) {
         self.config_mut().enable_synchronized_output = enabled;
+    }
+
+    /// Enable or disable CSI-u / Kitty keyboard protocol (disambiguate escape
+    /// codes) on unix platform
+    ///
+    /// By default, it's disabled.
+    fn enable_csi_u(&mut self, enabled: bool) {
+        self.config_mut().enable_csi_u = enabled;
     }
 
     /// Enable or disable signals in termios

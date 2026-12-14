@@ -38,6 +38,8 @@ use crate::{Cmd, Prompt, ReadlineError, Result, error};
 
 const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
 const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
+const KITTY_KEYBOARD_PUSH: &str = "\x1b[>1u";
+const KITTY_KEYBOARD_POP: &str = "\x1b[<u";
 const BEGIN_SYNCHRONIZED_UPDATE: &str = "\x1b[?2026h";
 const END_SYNCHRONIZED_UPDATE: &str = "\x1b[?2026l";
 
@@ -107,6 +109,7 @@ pub struct PosixMode {
     termios: Termios,
     tty_in: AltFd,
     tty_out: Option<AltFd>,
+    kitty_keyboard_out: Option<AltFd>,
     raw_mode: Arc<AtomicBool>,
 }
 
@@ -120,6 +123,10 @@ impl RawMode for PosixMode {
         // disable bracketed paste
         if let Some(out) = self.tty_out {
             write_all(out, BRACKETED_PASTE_OFF)?;
+        }
+        // pop Kitty keyboard protocol (CSI-u) mode
+        if let Some(out) = self.kitty_keyboard_out {
+            write_all(out, KITTY_KEYBOARD_POP)?;
         }
         self.raw_mode.store(false, Ordering::SeqCst);
         Ok(())
@@ -214,7 +221,6 @@ const RIGHT: char = 'C'; // kcuf1, kRIT*
 const LEFT: char = 'D'; // kcub1, kLFT*
 const END: char = 'F'; // kend*
 const HOME: char = 'H'; // khom*
-const INSERT: char = '2'; // kic*
 const DELETE: char = '3'; // kdch1, kDC*
 const PAGE_UP: char = '5'; // kpp, kPRV*
 const PAGE_DOWN: char = '6'; // knp, kNXT*
@@ -233,6 +239,262 @@ const CTRL_ALT_SHIFT: char = '8';
 const RXVT_SHIFT: char = '$';
 const RXVT_CTRL: char = '\x1e';
 const RXVT_CTRL_SHIFT: char = '@';
+
+fn decode_csi_modifiers(mods_num: u32) -> M {
+    let bits = mods_num.saturating_sub(1);
+    let mut m = M::NONE;
+    if bits & 1 != 0 {
+        m |= M::SHIFT;
+    }
+    if bits & 2 != 0 {
+        m |= M::ALT;
+    }
+    if bits & 4 != 0 {
+        m |= M::CTRL;
+    }
+    m
+}
+
+fn map_csi_codepoint(cp: u32, shifted_cp: Option<u32>, m: M) -> KeyEvent {
+    match cp {
+        13 | 57414 => E(K::Enter, m),
+        9 => {
+            if m.contains(M::SHIFT) {
+                E(K::BackTab, m ^ M::SHIFT)
+            } else {
+                E(K::Tab, m)
+            }
+        }
+        27 => E(K::Esc, m),
+        127 | 8 => E(K::Backspace, m),
+        _ => {
+            if m == M::SHIFT
+                && let Some(shifted) = shifted_cp.and_then(char::from_u32)
+            {
+                return E(K::Char(shifted), M::NONE);
+            }
+            if let Some(c) = char::from_u32(cp) {
+                KeyEvent::normalize(E(K::Char(c), m))
+            } else {
+                E(K::UnknownEscSeq, M::NONE)
+            }
+        }
+    }
+}
+
+/// Parse CSI-u / Kitty keyboard protocol parameters:
+/// `<codepoint>[:<shifted>[:<base>]][;<modifiers>[:<event_type>]][;<text>]`
+fn parse_csi_u(params: &str) -> KeyEvent {
+    let mut parts = params.split(';');
+    let Some(key_part) = parts.next() else {
+        return E(K::UnknownEscSeq, M::NONE);
+    };
+    let mut key_sub = key_part.split(':');
+    let Some(cp) = key_sub.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return E(K::UnknownEscSeq, M::NONE);
+    };
+    let shifted_cp = key_sub.next().and_then(|s| s.parse::<u32>().ok());
+
+    let mut mods_num = 1u32;
+    let mut event_type = 1u32;
+    if let Some(mod_part) = parts.next() {
+        let mut mod_sub = mod_part.split(':');
+        if let Some(m) = mod_sub.next().and_then(|s| s.parse::<u32>().ok()) {
+            mods_num = m;
+        }
+        if let Some(et) = mod_sub.next().and_then(|s| s.parse::<u32>().ok()) {
+            event_type = et;
+        }
+    }
+
+    // Ignore key-release events (event_type == 3).
+    if event_type == 3 {
+        return E(K::UnknownEscSeq, M::NONE);
+    }
+
+    let m = decode_csi_modifiers(mods_num);
+    map_csi_codepoint(cp, shifted_cp, m)
+}
+
+fn parse_legacy_mod_char(c: char) -> Option<M> {
+    match c {
+        SHIFT => Some(M::SHIFT),
+        ALT => Some(M::ALT),
+        ALT_SHIFT => Some(M::ALT_SHIFT),
+        CTRL => Some(M::CTRL),
+        CTRL_SHIFT => Some(M::CTRL_SHIFT),
+        CTRL_ALT => Some(M::CTRL_ALT),
+        CTRL_ALT_SHIFT => Some(M::CTRL_ALT_SHIFT),
+        _ => None,
+    }
+}
+
+/// Parse CSI sequences starting with an ASCII digit: `\E[<params><final_byte>`
+fn parse_csi_sequence(params: &str, final_byte: char) -> KeyEvent {
+    // Preserve legacy xterm/rxvt \E[1;<mod>u keypad mappings before CSI-u.
+    if final_byte == 'u'
+        && let Some(mod_str) = params.strip_prefix("1;")
+        && mod_str.len() == 1
+        && let Some(mc) = mod_str.chars().next()
+        && matches!(mc, CTRL | CTRL_SHIFT | CTRL_ALT | CTRL_ALT_SHIFT)
+        && let Some(m) = parse_legacy_mod_char(mc)
+    {
+        return E(K::Char('5'), m);
+    }
+
+    if final_byte == 'u' {
+        return parse_csi_u(params);
+    }
+
+    if final_byte == 'R' {
+        // Cursor position report
+        return E(K::UnknownEscSeq, M::NONE);
+    }
+
+    if final_byte == '~' {
+        let mut parts = params.split(';');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(p1), None, _, _) => {
+                return match p1 {
+                    "1" | "7" => E(K::Home, M::NONE), // tmux, rxvt
+                    "2" => E(K::Insert, M::NONE),
+                    "3" => E(K::Delete, M::NONE),
+                    "4" | "8" => E(K::End, M::NONE), // tmux, rxvt
+                    "5" => E(K::PageUp, M::NONE),
+                    "6" => E(K::PageDown, M::NONE),
+                    "11" => E(K::F(1), M::NONE),  // rxvt-unicode
+                    "12" => E(K::F(2), M::NONE),  // rxvt-unicode
+                    "13" => E(K::F(3), M::NONE),  // rxvt-unicode
+                    "14" => E(K::F(4), M::NONE),  // rxvt-unicode
+                    "15" => E(K::F(5), M::NONE),  // kf5
+                    "17" => E(K::F(6), M::NONE),  // kf6
+                    "18" => E(K::F(7), M::NONE),  // kf7
+                    "19" => E(K::F(8), M::NONE),  // kf8
+                    "20" => E(K::F(9), M::NONE),  // kf9
+                    "21" => E(K::F(10), M::NONE), // kf10
+                    "23" => E(K::F(11), M::NONE), // kf11
+                    "24" => E(K::F(12), M::NONE), // kf12
+                    "200" => E(K::BracketedPasteStart, M::NONE),
+                    "201" => E(K::BracketedPasteEnd, M::NONE),
+                    _ => {
+                        debug!(target: "rustyline", "unsupported esc sequence: \\E[{params}~");
+                        E(K::UnknownEscSeq, M::NONE)
+                    }
+                };
+            }
+            (Some(p1), Some(p2), None, _) => {
+                let m = p2
+                    .parse::<u32>()
+                    .ok()
+                    .map(decode_csi_modifiers)
+                    .unwrap_or(M::NONE);
+                if !m.is_empty() {
+                    let key = match p1 {
+                        "2" => Some(K::Insert),
+                        "3" => Some(K::Delete),
+                        "5" => Some(K::PageUp),
+                        "6" => Some(K::PageDown),
+                        "15" if m == M::CTRL => Some(K::F(5)),
+                        "17" if m == M::CTRL => Some(K::F(6)),
+                        "18" if m == M::CTRL => Some(K::F(7)),
+                        "19" if m == M::CTRL => Some(K::F(8)),
+                        "20" if m == M::CTRL => Some(K::F(9)),
+                        "21" if m == M::CTRL => Some(K::F(10)),
+                        "23" if m == M::CTRL => Some(K::F(11)),
+                        "24" if m == M::CTRL => Some(K::F(12)),
+                        _ => None,
+                    };
+                    if let Some(k) = key {
+                        return E(k, m);
+                    }
+                }
+            }
+            // xterm modifyOtherKeys: \E[27;<mod>;<codepoint>~
+            (Some("27"), Some(mod_str), Some(cp_str), None) => {
+                if let (Ok(mods_num), Ok(cp)) = (mod_str.parse::<u32>(), cp_str.parse::<u32>()) {
+                    let m = decode_csi_modifiers(mods_num);
+                    return map_csi_codepoint(cp, None, m);
+                }
+            }
+            _ => {}
+        }
+        debug!(target: "rustyline", "unsupported esc sequence: \\E[{params}~");
+        return E(K::UnknownEscSeq, M::NONE);
+    }
+
+    if let Some(mod_str) = params.strip_prefix("1;") {
+        // Meta + arrow on (some?) Macs when using iTerm defaults
+        if mod_str == "9" {
+            return match final_byte {
+                UP => E(K::Up, M::ALT),
+                DOWN => E(K::Down, M::ALT),
+                RIGHT => E(K::Right, M::ALT),
+                LEFT => E(K::Left, M::ALT),
+                _ => {
+                    debug!(target: "rustyline", "unsupported esc sequence: \\E[1;9{final_byte:?}");
+                    E(K::UnknownEscSeq, M::NONE)
+                }
+            };
+        }
+        if let Ok(mods_num) = mod_str.parse::<u32>() {
+            let m = decode_csi_modifiers(mods_num);
+            if !m.is_empty() {
+                let res = match final_byte {
+                    UP => Some(E(K::Up, m)),
+                    DOWN => Some(E(K::Down, m)),
+                    RIGHT => Some(E(K::Right, m)),
+                    LEFT => Some(E(K::Left, m)),
+                    END => Some(E(K::End, m)),
+                    HOME => Some(E(K::Home, m)),
+                    'P' if m == M::CTRL => Some(E(K::F(1), M::CTRL)),
+                    'Q' if m == M::CTRL => Some(E(K::F(2), M::CTRL)),
+                    'S' if m == M::CTRL => Some(E(K::F(4), M::CTRL)),
+                    'p'..='y' if m.contains(M::CTRL) => {
+                        let digit = char::from(b'0' + (final_byte as u8 - b'p'));
+                        Some(E(K::Char(digit), m))
+                    }
+                    _ => None,
+                };
+                if let Some(ev) = res {
+                    return ev;
+                }
+            }
+        }
+    }
+
+    // Single-digit parameter without ';' (rxvt / legacy ctrl-arrow)
+    if params.len() == 1
+        && let Some(seq2) = params.chars().next()
+    {
+        return match (seq2, final_byte) {
+            (DELETE, RXVT_CTRL) => E(K::Delete, M::CTRL),
+            (DELETE, RXVT_CTRL_SHIFT) => E(K::Delete, M::CTRL_SHIFT),
+            (CTRL, UP) => E(K::Up, M::CTRL),
+            (CTRL, DOWN) => E(K::Down, M::CTRL),
+            (CTRL, RIGHT) => E(K::Right, M::CTRL),
+            (CTRL, LEFT) => E(K::Left, M::CTRL),
+            (PAGE_UP, RXVT_CTRL) => E(K::PageUp, M::CTRL),
+            (PAGE_UP, RXVT_SHIFT) => E(K::PageUp, M::SHIFT),
+            (PAGE_UP, RXVT_CTRL_SHIFT) => E(K::PageUp, M::CTRL_SHIFT),
+            (PAGE_DOWN, RXVT_CTRL) => E(K::PageDown, M::CTRL),
+            (PAGE_DOWN, RXVT_SHIFT) => E(K::PageDown, M::SHIFT),
+            (PAGE_DOWN, RXVT_CTRL_SHIFT) => E(K::PageDown, M::CTRL_SHIFT),
+            (RXVT_HOME, RXVT_CTRL) => E(K::Home, M::CTRL),
+            (RXVT_HOME, RXVT_SHIFT) => E(K::Home, M::SHIFT),
+            (RXVT_HOME, RXVT_CTRL_SHIFT) => E(K::Home, M::CTRL_SHIFT),
+            (RXVT_END, RXVT_CTRL) => E(K::End, M::CTRL), // kEND5 or kel
+            (RXVT_END, RXVT_SHIFT) => E(K::End, M::SHIFT),
+            (RXVT_END, RXVT_CTRL_SHIFT) => E(K::End, M::CTRL_SHIFT),
+            _ => {
+                debug!(target: "rustyline", "unsupported esc sequence: \\E[{params}{final_byte:?}");
+                E(K::UnknownEscSeq, M::NONE)
+            }
+        };
+    }
+
+    debug!(target: "rustyline", "unsupported esc sequence: \\E[{params}{final_byte:?}");
+    E(K::UnknownEscSeq, M::NONE)
+}
 
 impl PosixRawReader {
     fn new(
@@ -324,16 +586,20 @@ impl PosixRawReader {
     fn escape_csi(&mut self) -> Result<KeyEvent> {
         let seq2 = self.next_char()?;
         if seq2.is_ascii_digit() {
-            match seq2 {
-                '0' | '9' => {
-                    debug!(target: "rustyline", "unsupported esc sequence: \\E[{seq2:?}");
-                    Ok(E(K::UnknownEscSeq, M::NONE))
+            // Read CSI parameter bytes (digits, ';', ':') until the final byte.
+            let mut params = String::with_capacity(16);
+            params.push(seq2);
+            let final_byte = loop {
+                let c = self.next_char()?;
+                if c.is_ascii_digit() || c == ';' || c == ':' {
+                    if params.len() < 64 {
+                        params.push(c);
+                    }
+                } else {
+                    break c;
                 }
-                _ => {
-                    // Extended escape, read additional byte.
-                    self.extended_escape(seq2)
-                }
-            }
+            };
+            Ok(parse_csi_sequence(&params, final_byte))
         } else if seq2 == '[' {
             let seq3 = self.next_char()?;
             // Linux console
@@ -371,301 +637,6 @@ impl PosixRawReader {
                 'd' => E(K::Left, M::SHIFT),  // rxvt
                 _ => {
                     debug!(target: "rustyline", "unsupported esc sequence: \\E[{seq2:?}");
-                    E(K::UnknownEscSeq, M::NONE)
-                }
-            })
-        }
-    }
-
-    /// Handle \E[ <seq2:digit> escape sequences
-    #[expect(clippy::cognitive_complexity)]
-    fn extended_escape(&mut self, seq2: char) -> Result<KeyEvent> {
-        let seq3 = self.next_char()?;
-        if seq3 == '~' {
-            Ok(match seq2 {
-                '1' | RXVT_HOME => E(K::Home, M::NONE), // tmux, xrvt
-                INSERT => E(K::Insert, M::NONE),
-                DELETE => E(K::Delete, M::NONE),
-                '4' | RXVT_END => E(K::End, M::NONE), // tmux, xrvt
-                PAGE_UP => E(K::PageUp, M::NONE),
-                PAGE_DOWN => E(K::PageDown, M::NONE),
-                _ => {
-                    debug!(target: "rustyline",
-                           "unsupported esc sequence: \\E[{seq2}~");
-                    E(K::UnknownEscSeq, M::NONE)
-                }
-            })
-        } else if seq3.is_ascii_digit() {
-            let seq4 = self.next_char()?;
-            if seq4 == '~' {
-                Ok(match (seq2, seq3) {
-                    ('1', '1') => E(K::F(1), M::NONE),  // rxvt-unicode
-                    ('1', '2') => E(K::F(2), M::NONE),  // rxvt-unicode
-                    ('1', '3') => E(K::F(3), M::NONE),  // rxvt-unicode
-                    ('1', '4') => E(K::F(4), M::NONE),  // rxvt-unicode
-                    ('1', '5') => E(K::F(5), M::NONE),  // kf5
-                    ('1', '7') => E(K::F(6), M::NONE),  // kf6
-                    ('1', '8') => E(K::F(7), M::NONE),  // kf7
-                    ('1', '9') => E(K::F(8), M::NONE),  // kf8
-                    ('2', '0') => E(K::F(9), M::NONE),  // kf9
-                    ('2', '1') => E(K::F(10), M::NONE), // kf10
-                    ('2', '3') => E(K::F(11), M::NONE), // kf11
-                    ('2', '4') => E(K::F(12), M::NONE), // kf12
-                    //('6', '2') => KeyCode::ScrollUp,
-                    //('6', '3') => KeyCode::ScrollDown,
-                    _ => {
-                        debug!(target: "rustyline",
-                               "unsupported esc sequence: \\E[{seq2}{seq3}~");
-                        E(K::UnknownEscSeq, M::NONE)
-                    }
-                })
-            } else if seq4 == ';' {
-                let seq5 = self.next_char()?;
-                if seq5.is_ascii_digit() {
-                    let seq6 = self.next_char()?;
-                    if seq6.is_ascii_digit() {
-                        self.next_char()?; // 'R' expected
-                        Ok(E(K::UnknownEscSeq, M::NONE))
-                    } else if seq6 == 'R' {
-                        Ok(E(K::UnknownEscSeq, M::NONE))
-                    } else if seq6 == '~' {
-                        Ok(match (seq2, seq3, seq5) {
-                            ('1', '5', CTRL) => E(K::F(5), M::CTRL),
-                            //('1', '5', '6') => E(K::F(17), M::CTRL),
-                            ('1', '7', CTRL) => E(K::F(6), M::CTRL),
-                            //('1', '7', '6') => E(K::F(18), M::CTRL),
-                            ('1', '8', CTRL) => E(K::F(7), M::CTRL),
-                            ('1', '9', CTRL) => E(K::F(8), M::CTRL),
-                            //('1', '9', '6') => E(K::F(19), M::CTRL),
-                            ('2', '0', CTRL) => E(K::F(9), M::CTRL),
-                            //('2', '0', '6') => E(K::F(21), M::CTRL),
-                            ('2', '1', CTRL) => E(K::F(10), M::CTRL),
-                            //('2', '1', '6') => E(K::F(22), M::CTRL),
-                            ('2', '3', CTRL) => E(K::F(11), M::CTRL),
-                            //('2', '3', '6') => E(K::F(23), M::CTRL),
-                            ('2', '4', CTRL) => E(K::F(12), M::CTRL),
-                            //('2', '4', '6') => E(K::F(24), M::CTRL),
-                            _ => {
-                                debug!(target: "rustyline",
-                                       "unsupported esc sequence: \\E[{seq2}{seq3};{seq5}~");
-                                E(K::UnknownEscSeq, M::NONE)
-                            }
-                        })
-                    } else {
-                        debug!(target: "rustyline",
-                               "unsupported esc sequence: \\E[{seq2}{seq3};{seq5}{seq6}");
-                        Ok(E(K::UnknownEscSeq, M::NONE))
-                    }
-                } else {
-                    debug!(target: "rustyline",
-                           "unsupported esc sequence: \\E[{seq2}{seq3};{seq5:?}");
-                    Ok(E(K::UnknownEscSeq, M::NONE))
-                }
-            } else if seq4.is_ascii_digit() {
-                let seq5 = self.next_char()?;
-                if seq5 == '~' {
-                    Ok(match (seq2, seq3, seq4) {
-                        ('2', '0', '0') => E(K::BracketedPasteStart, M::NONE),
-                        ('2', '0', '1') => E(K::BracketedPasteEnd, M::NONE),
-                        _ => {
-                            debug!(target: "rustyline",
-                                   "unsupported esc sequence: \\E[{seq2}{seq3}{seq4}~");
-                            E(K::UnknownEscSeq, M::NONE)
-                        }
-                    })
-                } else {
-                    debug!(target: "rustyline",
-                           "unsupported esc sequence: \\E[{seq2}{seq3}{seq4}{seq5}");
-                    Ok(E(K::UnknownEscSeq, M::NONE))
-                }
-            } else {
-                debug!(target: "rustyline",
-                       "unsupported esc sequence: \\E[{seq2}{seq3}{seq4:?}");
-                Ok(E(K::UnknownEscSeq, M::NONE))
-            }
-        } else if seq3 == ';' {
-            let seq4 = self.next_char()?;
-            if seq4.is_ascii_digit() {
-                let seq5 = self.next_char()?;
-                if seq5.is_ascii_digit() {
-                    self.next_char()?; // 'R' expected
-                    //
-                    //('1', '0', UP) => E(K::, M::), // Alt + Shift + Up
-                    Ok(E(K::UnknownEscSeq, M::NONE))
-                } else if seq2 == '1' {
-                    Ok(match (seq4, seq5) {
-                        (SHIFT, UP) => E(K::Up, M::SHIFT),     // ~ key_sr
-                        (SHIFT, DOWN) => E(K::Down, M::SHIFT), // ~ key_sf
-                        (SHIFT, RIGHT) => E(K::Right, M::SHIFT),
-                        (SHIFT, LEFT) => E(K::Left, M::SHIFT),
-                        (SHIFT, END) => E(K::End, M::SHIFT), // kEND
-                        (SHIFT, HOME) => E(K::Home, M::SHIFT), // kHOM
-                        //('2', 'P') => E(K::F(13), M::NONE),
-                        //('2', 'Q') => E(K::F(14), M::NONE),
-                        //('2', 'S') => E(K::F(16), M::NONE),
-                        (ALT, UP) => E(K::Up, M::ALT),
-                        (ALT, DOWN) => E(K::Down, M::ALT),
-                        (ALT, RIGHT) => E(K::Right, M::ALT),
-                        (ALT, LEFT) => E(K::Left, M::ALT),
-                        (ALT, END) => E(K::End, M::ALT),
-                        (ALT, HOME) => E(K::Home, M::ALT),
-                        (ALT_SHIFT, UP) => E(K::Up, M::ALT_SHIFT),
-                        (ALT_SHIFT, DOWN) => E(K::Down, M::ALT_SHIFT),
-                        (ALT_SHIFT, RIGHT) => E(K::Right, M::ALT_SHIFT),
-                        (ALT_SHIFT, LEFT) => E(K::Left, M::ALT_SHIFT),
-                        (ALT_SHIFT, END) => E(K::End, M::ALT_SHIFT),
-                        (ALT_SHIFT, HOME) => E(K::Home, M::ALT_SHIFT),
-                        (CTRL, UP) => E(K::Up, M::CTRL),
-                        (CTRL, DOWN) => E(K::Down, M::CTRL),
-                        (CTRL, RIGHT) => E(K::Right, M::CTRL),
-                        (CTRL, LEFT) => E(K::Left, M::CTRL),
-                        (CTRL, END) => E(K::End, M::CTRL),
-                        (CTRL, HOME) => E(K::Home, M::CTRL),
-                        (CTRL, 'P') => E(K::F(1), M::CTRL),
-                        (CTRL, 'Q') => E(K::F(2), M::CTRL),
-                        (CTRL, 'S') => E(K::F(4), M::CTRL),
-                        (CTRL, 'p') => E(K::Char('0'), M::CTRL),
-                        (CTRL, 'q') => E(K::Char('1'), M::CTRL),
-                        (CTRL, 'r') => E(K::Char('2'), M::CTRL),
-                        (CTRL, 's') => E(K::Char('3'), M::CTRL),
-                        (CTRL, 't') => E(K::Char('4'), M::CTRL),
-                        (CTRL, 'u') => E(K::Char('5'), M::CTRL),
-                        (CTRL, 'v') => E(K::Char('6'), M::CTRL),
-                        (CTRL, 'w') => E(K::Char('7'), M::CTRL),
-                        (CTRL, 'x') => E(K::Char('8'), M::CTRL),
-                        (CTRL, 'y') => E(K::Char('9'), M::CTRL),
-                        (CTRL_SHIFT, UP) => E(K::Up, M::CTRL_SHIFT),
-                        (CTRL_SHIFT, DOWN) => E(K::Down, M::CTRL_SHIFT),
-                        (CTRL_SHIFT, RIGHT) => E(K::Right, M::CTRL_SHIFT),
-                        (CTRL_SHIFT, LEFT) => E(K::Left, M::CTRL_SHIFT),
-                        (CTRL_SHIFT, END) => E(K::End, M::CTRL_SHIFT),
-                        (CTRL_SHIFT, HOME) => E(K::Home, M::CTRL_SHIFT),
-                        //('6', 'P') => E(K::F(13), M::CTRL),
-                        //('6', 'Q') => E(K::F(14), M::CTRL),
-                        //('6', 'S') => E(K::F(16), M::CTRL),
-                        (CTRL_SHIFT, 'p') => E(K::Char('0'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'q') => E(K::Char('1'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'r') => E(K::Char('2'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 's') => E(K::Char('3'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 't') => E(K::Char('4'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'u') => E(K::Char('5'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'v') => E(K::Char('6'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'w') => E(K::Char('7'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'x') => E(K::Char('8'), M::CTRL_SHIFT),
-                        (CTRL_SHIFT, 'y') => E(K::Char('9'), M::CTRL_SHIFT),
-                        (CTRL_ALT, UP) => E(K::Up, M::CTRL_ALT),
-                        (CTRL_ALT, DOWN) => E(K::Down, M::CTRL_ALT),
-                        (CTRL_ALT, RIGHT) => E(K::Right, M::CTRL_ALT),
-                        (CTRL_ALT, LEFT) => E(K::Left, M::CTRL_ALT),
-                        (CTRL_ALT, END) => E(K::End, M::CTRL_ALT),
-                        (CTRL_ALT, HOME) => E(K::Home, M::CTRL_ALT),
-                        (CTRL_ALT, 'p') => E(K::Char('0'), M::CTRL_ALT),
-                        (CTRL_ALT, 'q') => E(K::Char('1'), M::CTRL_ALT),
-                        (CTRL_ALT, 'r') => E(K::Char('2'), M::CTRL_ALT),
-                        (CTRL_ALT, 's') => E(K::Char('3'), M::CTRL_ALT),
-                        (CTRL_ALT, 't') => E(K::Char('4'), M::CTRL_ALT),
-                        (CTRL_ALT, 'u') => E(K::Char('5'), M::CTRL_ALT),
-                        (CTRL_ALT, 'v') => E(K::Char('6'), M::CTRL_ALT),
-                        (CTRL_ALT, 'w') => E(K::Char('7'), M::CTRL_ALT),
-                        (CTRL_ALT, 'x') => E(K::Char('8'), M::CTRL_ALT),
-                        (CTRL_ALT, 'y') => E(K::Char('9'), M::CTRL_ALT),
-                        (CTRL_ALT_SHIFT, UP) => E(K::Up, M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, DOWN) => E(K::Down, M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, RIGHT) => E(K::Right, M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, LEFT) => E(K::Left, M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, END) => E(K::End, M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, HOME) => E(K::Home, M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'p') => E(K::Char('0'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'q') => E(K::Char('1'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'r') => E(K::Char('2'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 's') => E(K::Char('3'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 't') => E(K::Char('4'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'u') => E(K::Char('5'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'v') => E(K::Char('6'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'w') => E(K::Char('7'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'x') => E(K::Char('8'), M::CTRL_ALT_SHIFT),
-                        (CTRL_ALT_SHIFT, 'y') => E(K::Char('9'), M::CTRL_ALT_SHIFT),
-                        // Meta + arrow on (some?) Macs when using iTerm
-                        // defaults
-                        ('9', UP) => E(K::Up, M::ALT),
-                        ('9', DOWN) => E(K::Down, M::ALT),
-                        ('9', RIGHT) => E(K::Right, M::ALT),
-                        ('9', LEFT) => E(K::Left, M::ALT),
-                        _ => {
-                            debug!(target: "rustyline",
-                                   "unsupported esc sequence: \\E[1;{seq4}{seq5:?}");
-                            E(K::UnknownEscSeq, M::NONE)
-                        }
-                    })
-                } else if seq5 == '~' {
-                    Ok(match (seq2, seq4) {
-                        (INSERT, SHIFT) => E(K::Insert, M::SHIFT),
-                        (INSERT, ALT) => E(K::Insert, M::ALT),
-                        (INSERT, ALT_SHIFT) => E(K::Insert, M::ALT_SHIFT),
-                        (INSERT, CTRL) => E(K::Insert, M::CTRL),
-                        (INSERT, CTRL_SHIFT) => E(K::Insert, M::CTRL_SHIFT),
-                        (INSERT, CTRL_ALT) => E(K::Insert, M::CTRL_ALT),
-                        (INSERT, CTRL_ALT_SHIFT) => E(K::Insert, M::CTRL_ALT_SHIFT),
-                        (DELETE, SHIFT) => E(K::Delete, M::SHIFT),
-                        (DELETE, ALT) => E(K::Delete, M::ALT),
-                        (DELETE, ALT_SHIFT) => E(K::Delete, M::ALT_SHIFT),
-                        (DELETE, CTRL) => E(K::Delete, M::CTRL),
-                        (DELETE, CTRL_SHIFT) => E(K::Delete, M::CTRL_SHIFT),
-                        (DELETE, CTRL_ALT) => E(K::Delete, M::CTRL_ALT),
-                        (DELETE, CTRL_ALT_SHIFT) => E(K::Delete, M::CTRL_ALT_SHIFT),
-                        (PAGE_UP, SHIFT) => E(K::PageUp, M::SHIFT),
-                        (PAGE_UP, ALT) => E(K::PageUp, M::ALT),
-                        (PAGE_UP, ALT_SHIFT) => E(K::PageUp, M::ALT_SHIFT),
-                        (PAGE_UP, CTRL) => E(K::PageUp, M::CTRL),
-                        (PAGE_UP, CTRL_SHIFT) => E(K::PageUp, M::CTRL_SHIFT),
-                        (PAGE_UP, CTRL_ALT) => E(K::PageUp, M::CTRL_ALT),
-                        (PAGE_UP, CTRL_ALT_SHIFT) => E(K::PageUp, M::CTRL_ALT_SHIFT),
-                        (PAGE_DOWN, SHIFT) => E(K::PageDown, M::SHIFT),
-                        (PAGE_DOWN, ALT) => E(K::PageDown, M::ALT),
-                        (PAGE_DOWN, ALT_SHIFT) => E(K::PageDown, M::ALT_SHIFT),
-                        (PAGE_DOWN, CTRL) => E(K::PageDown, M::CTRL),
-                        (PAGE_DOWN, CTRL_SHIFT) => E(K::PageDown, M::CTRL_SHIFT),
-                        (PAGE_DOWN, CTRL_ALT) => E(K::PageDown, M::CTRL_ALT),
-                        (PAGE_DOWN, CTRL_ALT_SHIFT) => E(K::PageDown, M::CTRL_ALT_SHIFT),
-                        _ => {
-                            debug!(target: "rustyline",
-                                   "unsupported esc sequence: \\E[{seq2};{seq4:?}~");
-                            E(K::UnknownEscSeq, M::NONE)
-                        }
-                    })
-                } else {
-                    debug!(target: "rustyline",
-                           "unsupported esc sequence: \\E[{seq2};{seq4}{seq5:?}");
-                    Ok(E(K::UnknownEscSeq, M::NONE))
-                }
-            } else {
-                debug!(target: "rustyline",
-                       "unsupported esc sequence: \\E[{seq2};{seq4:?}");
-                Ok(E(K::UnknownEscSeq, M::NONE))
-            }
-        } else {
-            Ok(match (seq2, seq3) {
-                (DELETE, RXVT_CTRL) => E(K::Delete, M::CTRL),
-                (DELETE, RXVT_CTRL_SHIFT) => E(K::Delete, M::CTRL_SHIFT),
-                (CTRL, UP) => E(K::Up, M::CTRL),
-                (CTRL, DOWN) => E(K::Down, M::CTRL),
-                (CTRL, RIGHT) => E(K::Right, M::CTRL),
-                (CTRL, LEFT) => E(K::Left, M::CTRL),
-                (PAGE_UP, RXVT_CTRL) => E(K::PageUp, M::CTRL),
-                (PAGE_UP, RXVT_SHIFT) => E(K::PageUp, M::SHIFT),
-                (PAGE_UP, RXVT_CTRL_SHIFT) => E(K::PageUp, M::CTRL_SHIFT),
-                (PAGE_DOWN, RXVT_CTRL) => E(K::PageDown, M::CTRL),
-                (PAGE_DOWN, RXVT_SHIFT) => E(K::PageDown, M::SHIFT),
-                (PAGE_DOWN, RXVT_CTRL_SHIFT) => E(K::PageDown, M::CTRL_SHIFT),
-                (RXVT_HOME, RXVT_CTRL) => E(K::Home, M::CTRL),
-                (RXVT_HOME, RXVT_SHIFT) => E(K::Home, M::SHIFT),
-                (RXVT_HOME, RXVT_CTRL_SHIFT) => E(K::Home, M::CTRL_SHIFT),
-                (RXVT_END, RXVT_CTRL) => E(K::End, M::CTRL), // kEND5 or kel
-                (RXVT_END, RXVT_SHIFT) => E(K::End, M::SHIFT),
-                (RXVT_END, RXVT_CTRL_SHIFT) => E(K::End, M::CTRL_SHIFT),
-                _ => {
-                    debug!(target: "rustyline",
-                           "unsupported esc sequence: \\E[{seq2}{seq3:?}");
                     E(K::UnknownEscSeq, M::NONE)
                 }
             })
@@ -1451,6 +1422,16 @@ impl Term for PosixTerminal {
             Some(self.tty_out)
         };
 
+        // push Kitty keyboard protocol (CSI-u) disambiguate mode
+        let kitty_keyboard_out = if !c.enable_csi_u() {
+            None
+        } else if let Err(e) = write_all(self.tty_out, KITTY_KEYBOARD_PUSH) {
+            debug!(target: "rustyline", "Cannot enable Kitty keyboard protocol: {e}");
+            None
+        } else {
+            Some(self.tty_out)
+        };
+
         // when all ExternalPrinter are dropped there is no need to use
         // `pipe_reader`
         if Arc::strong_count(&self.raw_mode) == 1 {
@@ -1463,6 +1444,7 @@ impl Term for PosixTerminal {
                 termios: original_mode,
                 tty_in: self.tty_in,
                 tty_out: out,
+                kitty_keyboard_out,
                 raw_mode: self.raw_mode.clone(),
             },
             key_map,
@@ -1739,8 +1721,9 @@ mod termios_ {
 mod test {
     use nix::libc::STDOUT_FILENO;
 
-    use super::{AltFd, Position, PosixRenderer, PosixTerminal, Renderer as _};
+    use super::{AltFd, Position, PosixRenderer, PosixTerminal, Renderer as _, parse_csi_sequence};
     use crate::config::BellStyle;
+    use crate::keys::{KeyCode as K, KeyEvent as E, Modifiers as M};
     use crate::layout::GraphemeClusterMode;
     use crate::line_buffer::{LineBuffer, NoListener};
 
@@ -1804,6 +1787,56 @@ mod test {
         assert_eq!(
             "\r\u{1b}[K> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\u{1b}[1C",
             out.buffer
+        );
+    }
+
+    #[test]
+    fn test_parse_csi_u() {
+        assert_eq!(parse_csi_sequence("13", 'u'), E(K::Enter, M::NONE));
+        assert_eq!(parse_csi_sequence("13;2", 'u'), E(K::Enter, M::SHIFT));
+        assert_eq!(parse_csi_sequence("13;5", 'u'), E(K::Enter, M::CTRL));
+        assert_eq!(parse_csi_sequence("13;3", 'u'), E(K::Enter, M::ALT));
+        assert_eq!(parse_csi_sequence("57414;2", 'u'), E(K::Enter, M::SHIFT));
+        assert_eq!(parse_csi_sequence("27", 'u'), E(K::Esc, M::NONE));
+        assert_eq!(parse_csi_sequence("99;5", 'u'), E(K::Char('C'), M::CTRL));
+        assert_eq!(parse_csi_sequence("106;5", 'u'), E(K::Char('J'), M::CTRL));
+        assert_eq!(parse_csi_sequence("9;2", 'u'), E(K::BackTab, M::NONE));
+        assert_eq!(parse_csi_sequence("127", 'u'), E(K::Backspace, M::NONE));
+        assert_eq!(parse_csi_sequence("127;3", 'u'), E(K::Backspace, M::ALT));
+        assert_eq!(parse_csi_sequence("97:65;2", 'u'), E(K::Char('A'), M::NONE));
+        // Lock modifier bits (CapsLock=64, NumLock=128) are ignored
+        assert_eq!(parse_csi_sequence("13;130", 'u'), E(K::Enter, M::SHIFT));
+        // Key repeat event (event_type == 2) is handled normally
+        assert_eq!(parse_csi_sequence("13;2:2", 'u'), E(K::Enter, M::SHIFT));
+        // Key release event (event_type == 3) is ignored
+        assert_eq!(
+            parse_csi_sequence("13;2:3", 'u'),
+            E(K::UnknownEscSeq, M::NONE)
+        );
+    }
+
+    #[test]
+    fn test_parse_modify_other_keys_and_legacy_csi() {
+        // xterm modifyOtherKeys
+        assert_eq!(parse_csi_sequence("27;2;13", '~'), E(K::Enter, M::SHIFT));
+        assert_eq!(parse_csi_sequence("27;5;13", '~'), E(K::Enter, M::CTRL));
+        // Legacy sequences
+        assert_eq!(
+            parse_csi_sequence("200", '~'),
+            E(K::BracketedPasteStart, M::NONE)
+        );
+        assert_eq!(
+            parse_csi_sequence("201", '~'),
+            E(K::BracketedPasteEnd, M::NONE)
+        );
+        assert_eq!(parse_csi_sequence("1;5", 'A'), E(K::Up, M::CTRL));
+        assert_eq!(parse_csi_sequence("1;2", 'D'), E(K::Left, M::SHIFT));
+        assert_eq!(parse_csi_sequence("3", '~'), E(K::Delete, M::NONE));
+        assert_eq!(parse_csi_sequence("15;5", '~'), E(K::F(5), M::CTRL));
+        assert_eq!(parse_csi_sequence("1;5", 'u'), E(K::Char('5'), M::CTRL));
+        assert_eq!(
+            parse_csi_sequence("12;34", 'R'),
+            E(K::UnknownEscSeq, M::NONE)
         );
     }
 }

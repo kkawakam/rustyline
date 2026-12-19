@@ -41,6 +41,7 @@ mod tty;
 mod undo;
 pub mod validate;
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::{fmt, result};
@@ -209,7 +210,6 @@ fn complete_line<H: Helper, P: Prompt + ?Sized>(
         // corresponding completion_type
         #[cfg(all(unix, feature = "with-fuzzy"))]
         {
-            use std::borrow::Cow;
             if CompletionType::Fuzzy == config.completion_type() {
                 struct Candidate {
                     index: usize,
@@ -298,11 +298,21 @@ fn complete_hint_line<H: Helper, P: Prompt + ?Sized>(s: &mut State<'_, '_, H, P>
     s.refresh_line()
 }
 
-fn page_completions<C: Candidate, H: Helper, P: Prompt + ?Sized>(
+fn format_list_candidate<'c, H: Completer + Highlighter>(
+    highlighter: Option<&H>,
+    candidate: &'c H::Candidate,
+) -> Cow<'c, str> {
+    match highlighter {
+        Some(h) => h.highlight_completion(candidate, CompletionType::List),
+        None => Cow::Borrowed(candidate.display()),
+    }
+}
+
+fn page_completions<H: Helper, P: Prompt + ?Sized>(
     rdr: &mut <Terminal as Term>::Reader,
     s: &mut State<'_, '_, H, P>,
     input_state: &mut InputState,
-    candidates: &[C],
+    candidates: &[H::Candidate],
 ) -> Result<Option<Cmd>> {
     use std::cmp;
 
@@ -356,13 +366,9 @@ fn page_completions<C: Candidate, H: Helper, P: Prompt + ?Sized>(
         for col in 0..num_cols {
             let i = (col * num_rows) + row;
             if i < nbc {
-                let candidate = &candidates[i as usize].display();
-                let width = s.layout.width(candidate);
-                if let Some(highlighter) = s.highlighter() {
-                    ab.push_str(&highlighter.highlight_candidate(candidate, CompletionType::List));
-                } else {
-                    ab.push_str(candidate);
-                }
+                let candidate = &candidates[i as usize];
+                let width = s.layout.width(candidate.display());
+                ab.push_str(&format_list_candidate(s.highlighter(), candidate));
                 if ((col + 1) * num_rows) + row < nbc {
                     for _ in width..max_width {
                         ab.push(' ');

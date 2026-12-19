@@ -3,6 +3,7 @@
 use std::borrow::Cow::{self, Borrowed, Owned};
 use std::cell::Cell;
 
+use crate::completion::{Candidate, Completer};
 use crate::config::CompletionType;
 
 /// Describe which kind of action has been triggering the call to
@@ -47,17 +48,29 @@ pub trait Highlighter {
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
         Borrowed(hint)
     }
-    /// Takes the completion `candidate` and
-    /// returns the highlighted version (with ANSI color).
+    /// Highlights a candidate's display text for [`CompletionType::List`].
     ///
-    /// Currently, used only with [`CompletionType::List`].
+    /// Override [`Self::highlight_completion`] to access candidate metadata.
     fn highlight_candidate<'c>(
         &self,
-        candidate: &'c str, // FIXME should be Completer::Candidate
+        candidate: &'c str,
         completion: CompletionType,
     ) -> Cow<'c, str> {
         let _ = completion;
         Borrowed(candidate)
+    }
+    /// Highlights a completion candidate for [`CompletionType::List`].
+    ///
+    /// By default, passes [`Candidate::display`] to [`Self::highlight_candidate`].
+    fn highlight_completion<'c>(
+        &self,
+        candidate: &'c <Self as Completer>::Candidate,
+        completion: CompletionType,
+    ) -> Cow<'c, str>
+    where
+        Self: Completer + Sized,
+    {
+        self.highlight_candidate(candidate.display(), completion)
     }
     /// Tells if `line` needs to be highlighted when a specific char is typed or
     /// when cursor is moved under a specific char.

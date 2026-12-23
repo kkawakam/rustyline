@@ -52,7 +52,7 @@ pub use rustyline_derive::{Completer, Helper, Highlighter, Hinter, Validator};
 
 #[cfg(feature = "custom-bindings")]
 pub use crate::binding::{ConditionalEventHandler, Event, EventContext, EventHandler};
-use crate::completion::{Candidate, Completer, longest_common_prefix};
+use crate::completion::{Candidate as _, Completer, longest_common_prefix};
 pub use crate::config::{Behavior, ColorMode, CompletionType, Config, EditMode, HistoryDuplicates};
 use crate::edit::{RefreshKind, State};
 use crate::error::ReadlineError;

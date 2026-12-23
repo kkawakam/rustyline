@@ -3,7 +3,7 @@
 use std::borrow::Cow::{self, Borrowed, Owned};
 use std::cell::Cell;
 
-use crate::completion::{Candidate, Completer};
+use crate::completion::{Candidate as _, Completer};
 use crate::config::CompletionType;
 
 /// Describe which kind of action has been triggering the call to
@@ -61,7 +61,7 @@ pub trait Highlighter {
     }
     /// Highlights a completion candidate for [`CompletionType::List`].
     ///
-    /// By default, passes [`Candidate::display`] to [`Self::highlight_candidate`].
+    /// By default, passes [`Candidate::display`](crate::completion::Candidate::display) to [`Self::highlight_candidate`].
     fn highlight_completion<'c>(
         &self,
         candidate: &'c <Self as Completer>::Candidate,

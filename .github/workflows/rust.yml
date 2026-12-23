@@ -51,6 +51,17 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - uses: hecrj/setup-rust-action@v2
+        with:
+          rust-version: 1.95.0
+      - run: cargo check --workspace --all-features
+
   direct-minimal-versions:
     name: Test min versions
     runs-on: ubuntu-latest

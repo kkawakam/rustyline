@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::vec::IntoIter;
 
-use crate::completion::Completer;
+use crate::completion::{Candidate, Completer, Pair};
 use crate::config::{CompletionType, Config, Configurer as _, EditMode};
 use crate::edit::Ed;
 use crate::highlight::Highlighter;
@@ -54,6 +55,101 @@ impl Hinter for SimpleCompleter {
 impl Helper for SimpleCompleter {}
 impl Highlighter for SimpleCompleter {}
 impl Validator for SimpleCompleter {}
+
+#[test]
+fn list_highlighting_uses_candidate_metadata() {
+    struct Entry {
+        display: &'static str,
+        replacement: &'static str,
+        is_dir: bool,
+    }
+    impl Candidate for Entry {
+        fn display(&self) -> &str {
+            self.display
+        }
+        fn replacement(&self) -> &str {
+            self.replacement
+        }
+    }
+
+    struct Files;
+    impl Completer for Files {
+        type Candidate = Entry;
+    }
+    impl Highlighter for Files {
+        fn highlight_completion<'c>(
+            &self,
+            candidate: &'c Entry,
+            completion: CompletionType,
+        ) -> Cow<'c, str> {
+            assert_eq!(completion, CompletionType::List);
+            let color = if candidate.is_dir { 34 } else { 32 };
+            Cow::Owned(format!("\x1b[{color}m{}\x1b[0m", candidate.display()))
+        }
+    }
+
+    let file = Entry {
+        display: "src",
+        replacement: "src",
+        is_dir: false,
+    };
+    let dir = Entry {
+        display: "src",
+        replacement: "src/",
+        is_dir: true,
+    };
+    let highlighted = super::format_list_candidate(Some(&Files), &file);
+    assert_eq!(highlighted, "\x1b[32msrc\x1b[0m");
+    let highlighted = super::format_list_candidate(Some(&Files), &dir);
+    assert_eq!(highlighted, "\x1b[34msrc\x1b[0m");
+    assert_eq!(super::format_list_candidate::<Files>(None, &dir), "src");
+    assert_eq!(file.replacement(), "src");
+    assert_eq!(dir.replacement(), "src/");
+}
+
+#[test]
+fn list_highlighting_forwards_display_to_string_callback() {
+    struct Legacy;
+    impl Completer for Legacy {
+        type Candidate = Pair;
+    }
+    impl Highlighter for Legacy {
+        fn highlight_candidate<'c>(
+            &self,
+            candidate: &'c str,
+            completion: CompletionType,
+        ) -> Cow<'c, str> {
+            assert_eq!(completion, CompletionType::List);
+            assert_eq!(candidate, "label");
+            Cow::Owned(format!("\x1b[1m{candidate}\x1b[0m"))
+        }
+    }
+
+    let pair = Pair {
+        display: "label".into(),
+        replacement: "value".into(),
+    };
+    let highlighted = super::format_list_candidate(Some(&Legacy), &pair);
+    assert_eq!(highlighted, "\x1b[1mlabel\x1b[0m");
+    assert_eq!(pair.replacement(), "value");
+}
+
+#[test]
+fn default_list_highlighting_borrows_display() {
+    struct Plain;
+    impl Completer for Plain {
+        type Candidate = Pair;
+    }
+    impl Highlighter for Plain {}
+
+    let pair = Pair {
+        display: "label".into(),
+        replacement: "value".into(),
+    };
+    let highlighted = super::format_list_candidate(Some(&Plain), &pair);
+    assert!(matches!(highlighted, Cow::Borrowed("label")));
+    assert_eq!(pair.replacement(), "value");
+}
 
 #[test]
 fn complete_line() {

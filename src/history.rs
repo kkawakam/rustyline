@@ -548,11 +548,24 @@ impl FileHistory {
         Ok(())
     }
 
+    /// Invalid UTF-8 sequences are replaced so that one bad line does not
+    /// prevent the other entries from being loaded (and then saved).
+    fn decode_line(mut line: Vec<u8>) -> String {
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        String::from_utf8(line).unwrap_or_else(|err| {
+            let line = String::from_utf8_lossy(err.as_bytes()).into_owned();
+            warn!(target: "rustyline", "invalid UTF-8 in history line: {line}");
+            line
+        })
+    }
+
     fn load_from(&mut self, file: &File) -> Result<bool> {
         use std::io::{BufRead as _, BufReader};
 
         let rdr = BufReader::new(file);
-        let mut lines = rdr.lines();
+        let mut lines = rdr.split(b'\n').map(|line| line.map(Self::decode_line));
         let mut v2 = false;
         if let Some(first) = lines.next() {
             let line = first?;
@@ -986,6 +999,35 @@ mod tests {
         assert_eq!(history[0], "test\\n \\abc \\123");
         assert_eq!(history[1], "123\\n\\\\n");
         assert_eq!(history[2], "abcde");
+
+        tf.close()?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "with-file-history")]
+    #[cfg_attr(miri, ignore)] // unsupported operation: `getcwd` not available when isolation is enabled
+    fn invalid_utf8() -> Result<()> {
+        let tf = tempfile::NamedTempFile::new()?;
+        let data = b"#V2\none\nbad\xff\nthree\n";
+        let expected = ["one", "bad\u{fffd}", "three", "four"];
+
+        std::fs::write(tf.path(), data)?;
+        let mut history = DefaultHistory::new();
+        history.load(tf.path())?;
+        history.add("four")?;
+        history.save(tf.path())?;
+        let mut saved = DefaultHistory::new();
+        saved.load(tf.path())?;
+        assert!(saved.iter().eq(expected));
+
+        std::fs::write(tf.path(), data)?;
+        let mut history = DefaultHistory::new();
+        history.add("four")?;
+        history.append(tf.path())?;
+        let mut appended = DefaultHistory::new();
+        appended.load(tf.path())?;
+        assert!(appended.iter().eq(expected));
 
         tf.close()?;
         Ok(())

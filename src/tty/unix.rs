@@ -1511,12 +1511,18 @@ impl Term for PosixTerminal {
     }
 
     fn create_external_printer(&mut self) -> Result<ExternalPrinter> {
-        use nix::unistd::pipe;
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        use nix::unistd::{dup, pipe};
+        // `PosixTerminal::drop` closes its descriptor, so the printer keeps its own
+        // duplicate instead of a raw descriptor number that the next opened file
+        // would reuse.
+        let tty_out = File::from(dup(self.tty_out)?);
+        fcntl(&tty_out, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         if let Some(ref writer) = self.pipe_writer {
             return Ok(ExternalPrinter {
                 writer: writer.clone(),
                 raw_mode: self.raw_mode.clone(),
-                tty_out: self.tty_out,
+                tty_out,
             });
         }
         if self.unsupported || !self.is_input_tty() || !self.is_output_tty() {
@@ -1531,7 +1537,7 @@ impl Term for PosixTerminal {
         Ok(ExternalPrinter {
             writer,
             raw_mode: self.raw_mode.clone(),
-            tty_out: self.tty_out,
+            tty_out,
         })
     }
 
@@ -1558,14 +1564,14 @@ impl Drop for PosixTerminal {
 pub struct ExternalPrinter {
     writer: PipeWriter,
     raw_mode: Arc<AtomicBool>,
-    tty_out: AltFd,
+    tty_out: File,
 }
 
 impl super::ExternalPrinter for ExternalPrinter {
     fn print(&mut self, msg: String) -> Result<()> {
         // write directly to stdout/stderr while not in raw mode
         if !self.raw_mode.load(Ordering::SeqCst) {
-            write_all(self.tty_out, msg.as_str())?;
+            (&self.tty_out).write_all(msg.as_bytes())?;
         } else {
             match self.writer.0.lock() {
                 Ok(mut writer) => {
@@ -1770,6 +1776,53 @@ mod test {
     fn test_sync() {
         fn assert_sync<T: Sync>() {}
         assert_sync::<PosixTerminal>();
+    }
+
+    #[test]
+    fn external_printer_writes_to_tty_after_terminal_drop() {
+        use std::fs::{self, File};
+        use std::os::fd::IntoRawFd as _;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::PosixTerminal;
+        use crate::tty::{ExternalPrinter as _, Term as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tty_path = dir.path().join("tty");
+        let fd = File::create(&tty_path).unwrap().into_raw_fd();
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let pipe_writer = (
+            Arc::new(std::sync::Mutex::new(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&tty_path)
+                    .unwrap(),
+            )),
+            sender,
+        );
+        let mut term = PosixTerminal {
+            unsupported: false,
+            tty_in: AltFd(fd),
+            is_in_a_tty: true,
+            tty_out: AltFd(fd),
+            is_out_a_tty: true,
+            close_on_drop: true,
+            raw_mode: Arc::new(AtomicBool::new(false)),
+            pipe_reader: None,
+            pipe_writer: Some(pipe_writer),
+        };
+        let mut printer = term.create_external_printer().unwrap();
+        drop(term); // closes `fd`
+
+        // Typically gets the descriptor number the terminal just released.
+        let unrelated_path = dir.path().join("unrelated.txt");
+        let _unrelated = File::create(&unrelated_path).unwrap();
+
+        printer.print("hello\n".into()).unwrap();
+        assert_eq!("hello\n", fs::read_to_string(&tty_path).unwrap());
+        assert_eq!("", fs::read_to_string(&unrelated_path).unwrap());
     }
 
     #[test]

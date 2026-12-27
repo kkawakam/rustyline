@@ -1721,11 +1721,15 @@ mod termios_ {
 mod test {
     use nix::libc::STDOUT_FILENO;
 
-    use super::{AltFd, Position, PosixRenderer, PosixTerminal, Renderer as _, parse_csi_sequence};
+    use super::{
+        AltFd, Position, PosixRawReader, PosixRenderer, PosixTerminal, RawReader as _,
+        Renderer as _, parse_csi_sequence,
+    };
     use crate::config::BellStyle;
     use crate::keys::{KeyCode as K, KeyEvent as E, Modifiers as M};
     use crate::layout::GraphemeClusterMode;
     use crate::line_buffer::{LineBuffer, NoListener};
+    use crate::{Config, ReadlineError};
 
     #[test]
     #[ignore]
@@ -1788,6 +1792,82 @@ mod test {
             "\r\u{1b}[K> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\u{1b}[1C",
             out.buffer
         );
+    }
+
+    fn with_input(prefix: &[u8], rest: &[u8], check: impl FnOnce(&mut PosixRawReader)) {
+        use std::fs::File;
+        use std::io::{BufRead as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        let (input, output) = nix::unistd::pipe().unwrap();
+        let mut output = File::from(output);
+        let mut reader = PosixRawReader::new(
+            AltFd(input.as_raw_fd()),
+            None,
+            None,
+            &Config::default(),
+            Default::default(),
+            None,
+            #[cfg(target_os = "macos")]
+            false,
+        );
+        // Force a refill at the split without relying on timing between writes.
+        output.write_all(prefix).unwrap();
+        assert_eq!(reader.tty_in.fill_buf().unwrap(), prefix);
+        output.write_all(rest).unwrap();
+        drop(output);
+        check(&mut reader);
+    }
+
+    const CSI_CASES: &[(&str, E)] = &[
+        ("\x1b[13;2u", E(K::Enter, M::SHIFT)),
+        ("\x1b[99;5u", E(K::Char('C'), M::CTRL)),
+        ("\x1b[9;2u", E(K::BackTab, M::NONE)),
+        ("\x1b[97:65:97;2:2;65u", E(K::Char('A'), M::NONE)),
+        ("\x1b[13;2:3u", E(K::UnknownEscSeq, M::NONE)),
+        ("\x1b[27;2;13~", E(K::Enter, M::SHIFT)),
+        ("\x1b[1;5A", E(K::Up, M::CTRL)),
+        ("\x1b[1;5u", E(K::Char('5'), M::CTRL)),
+        ("\x1b[5$", E(K::PageUp, M::SHIFT)),
+        ("\x1b[200~", E(K::BracketedPasteStart, M::NONE)),
+        ("\x1b[201~", E(K::BracketedPasteEnd, M::NONE)),
+        ("\x1b[12;34R", E(K::UnknownEscSeq, M::NONE)),
+        ("\x1b[999;42z", E(K::UnknownEscSeq, M::NONE)),
+    ];
+
+    #[test]
+    fn csi_reads_exactly_one_sequence_across_refills() {
+        for &(seq, expected) in CSI_CASES {
+            let input = format!("{seq}\x1b[Dx");
+            for split in 1..=input.len() {
+                let (prefix, rest) = input.as_bytes().split_at(split);
+                with_input(prefix, rest, |reader| {
+                    for key in [expected, E(K::Left, M::NONE), E(K::Char('x'), M::NONE)] {
+                        assert_eq!(
+                            reader.next_key(false).unwrap(),
+                            key,
+                            "{seq:?} split at {split}"
+                        );
+                    }
+                    assert!(matches!(reader.next_key(false), Err(ReadlineError::Eof)));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn csi_truncated_at_eof_does_not_emit_a_key() {
+        for &(seq, _) in CSI_CASES {
+            // A lone ESC may be a key in its own right. Start after ESC [.
+            for end in 2..seq.len() {
+                with_input(&seq.as_bytes()[..end], &[], |reader| {
+                    assert!(
+                        matches!(reader.next_key(false), Err(ReadlineError::Eof)),
+                        "{seq:?} truncated at {end}"
+                    );
+                });
+            }
+        }
     }
 
     #[test]

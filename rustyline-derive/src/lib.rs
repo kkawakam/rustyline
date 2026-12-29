@@ -5,14 +5,11 @@ use syn::{Data, DeriveInput, Field, Index, Path, parse_macro_input};
 
 fn get_field_by_attr<'a>(data: &'a Data, ident: &str) -> Option<(usize, &'a Field)> {
     if let Data::Struct(struct_data) = &data {
-        let mut fields = struct_data.fields.iter().enumerate().filter(|(_, field)| {
-            field.attrs.iter().any(|attr| {
-                attr.path().is_ident("rustyline")
-                    && attr
-                        .parse_args::<Path>()
-                        .is_ok_and(|arg| arg.is_ident(ident))
-            })
-        });
+        let mut fields = struct_data
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| has_attr(field, ident));
 
         let field = fields.next();
 
@@ -24,6 +21,15 @@ fn get_field_by_attr<'a>(data: &'a Data, ident: &str) -> Option<(usize, &'a Fiel
     } else {
         None
     }
+}
+
+fn has_attr(field: &Field, ident: &str) -> bool {
+    field.attrs.iter().any(|attr| {
+        attr.path().is_ident("rustyline")
+            && attr
+                .parse_args::<Path>()
+                .is_ok_and(|arg| arg.is_ident(ident))
+    })
 }
 
 fn field_name_or_index_token(index: usize, field: &Field) -> TokenStream2 {
@@ -98,6 +104,19 @@ pub fn highlighter_macro_derive(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let expanded = if let Some((index, field)) = get_field_by_attr(&input.data, "Highlighter") {
         let field_name_or_index = field_name_or_index_token(index, field);
+        // `highlight_candidate` needs the highlighter to be the completer as well.
+        // Otherwise, keep the default implementation (display text as is).
+        let highlight_candidate = has_attr(field, "Completer").then(|| {
+            quote! {
+                fn highlight_candidate<'c>(
+                    &self,
+                    candidate: &'c <Self as ::rustyline::completion::Completer>::Candidate,
+                    completion: ::rustyline::config::CompletionType,
+                ) -> ::std::borrow::Cow<'c, str> {
+                    ::rustyline::highlight::Highlighter::highlight_candidate(&self.#field_name_or_index, candidate, completion)
+                }
+            }
+        });
 
         quote! {
             #[automatically_derived]
@@ -118,13 +137,7 @@ pub fn highlighter_macro_derive(input: TokenStream) -> TokenStream {
                     ::rustyline::highlight::Highlighter::highlight_hint(&self.#field_name_or_index, hint)
                 }
 
-                fn highlight_candidate<'c>(
-                    &self,
-                    candidate: &'c str,
-                    completion: ::rustyline::config::CompletionType,
-                ) -> ::std::borrow::Cow<'c, str> {
-                    ::rustyline::highlight::Highlighter::highlight_candidate(&self.#field_name_or_index, candidate, completion)
-                }
+                #highlight_candidate
 
                 fn highlight_char(&self, line: &str, pos: usize, kind: ::rustyline::highlight::CmdKind) -> bool {
                     ::rustyline::highlight::Highlighter::highlight_char(&self.#field_name_or_index, line, pos, kind)

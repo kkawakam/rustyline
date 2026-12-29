@@ -48,21 +48,12 @@ pub trait Highlighter {
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
         Borrowed(hint)
     }
-    /// Highlights a candidate's display text for [`CompletionType::List`].
+    /// Takes the completion `candidate` and
+    /// returns the highlighted version (with ANSI color) of its
+    /// [display text](crate::completion::Candidate::display).
     ///
-    /// Override [`Self::highlight_completion`] to access candidate metadata.
+    /// Currently, used only with [`CompletionType::List`].
     fn highlight_candidate<'c>(
-        &self,
-        candidate: &'c str,
-        completion: CompletionType,
-    ) -> Cow<'c, str> {
-        let _ = completion;
-        Borrowed(candidate)
-    }
-    /// Highlights a completion candidate for [`CompletionType::List`].
-    ///
-    /// By default, passes [`Candidate::display`](crate::completion::Candidate::display) to [`Self::highlight_candidate`].
-    fn highlight_completion<'c>(
         &self,
         candidate: &'c <Self as Completer>::Candidate,
         completion: CompletionType,
@@ -70,7 +61,8 @@ pub trait Highlighter {
     where
         Self: Completer + Sized,
     {
-        self.highlight_candidate(candidate.display(), completion)
+        let _ = completion;
+        Borrowed(candidate.display())
     }
     /// Tells if `line` needs to be highlighted when a specific char is typed or
     /// when cursor is moved under a specific char.

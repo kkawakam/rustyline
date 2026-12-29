@@ -105,8 +105,8 @@ fn complete_line<H: Helper, P: Prompt + ?Sized>(
             if i < candidates.len() {
                 let candidate = candidates[i].replacement();
                 // TODO we can't highlight the line buffer directly
-                /*let candidate = if let Some(highlighter) = s.highlighter {
-                    highlighter.highlight_candidate(candidate, CompletionType::Circular)
+                /*let candidate = if let Some(highlighter) = s.highlighter() {
+                    highlighter.highlight_candidate(&candidates[i], CompletionType::Circular)
                 } else {
                     Borrowed(candidate)
                 };*/
@@ -303,7 +303,7 @@ fn format_list_candidate<'c, H: Completer + Highlighter>(
     candidate: &'c H::Candidate,
 ) -> Cow<'c, str> {
     match highlighter {
-        Some(h) => h.highlight_completion(candidate, CompletionType::List),
+        Some(h) => h.highlight_candidate(candidate, CompletionType::List),
         None => Cow::Borrowed(candidate.display()),
     }
 }

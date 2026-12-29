@@ -77,7 +77,7 @@ fn list_highlighting_uses_candidate_metadata() {
         type Candidate = Entry;
     }
     impl Highlighter for Files {
-        fn highlight_completion<'c>(
+        fn highlight_candidate<'c>(
             &self,
             candidate: &'c Entry,
             completion: CompletionType,
@@ -105,33 +105,6 @@ fn list_highlighting_uses_candidate_metadata() {
     assert_eq!(super::format_list_candidate::<Files>(None, &dir), "src");
     assert_eq!(file.replacement(), "src");
     assert_eq!(dir.replacement(), "src/");
-}
-
-#[test]
-fn list_highlighting_forwards_display_to_string_callback() {
-    struct Legacy;
-    impl Completer for Legacy {
-        type Candidate = Pair;
-    }
-    impl Highlighter for Legacy {
-        fn highlight_candidate<'c>(
-            &self,
-            candidate: &'c str,
-            completion: CompletionType,
-        ) -> Cow<'c, str> {
-            assert_eq!(completion, CompletionType::List);
-            assert_eq!(candidate, "label");
-            Cow::Owned(format!("\x1b[1m{candidate}\x1b[0m"))
-        }
-    }
-
-    let pair = Pair {
-        display: "label".into(),
-        replacement: "value".into(),
-    };
-    let highlighted = super::format_list_candidate(Some(&Legacy), &pair);
-    assert_eq!(highlighted, "\x1b[1mlabel\x1b[0m");
-    assert_eq!(pair.replacement(), "value");
 }
 
 #[test]

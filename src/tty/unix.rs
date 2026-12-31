@@ -1358,7 +1358,10 @@ pub struct PosixTerminal {
     is_in_a_tty: bool,
     tty_out: AltFd,
     is_out_a_tty: bool,
-    close_on_drop: bool,
+    // Keeps an owned tty descriptor (e.g. /dev/tty opened under PreferTerm) alive
+    // across clones and ExternalPrinter instances so the raw fd cannot be closed
+    // and reused by another file.
+    owned_tty: Option<Arc<File>>,
     raw_mode: Arc<AtomicBool>,
     // external print reader
     pipe_reader: Option<PipeReader>,
@@ -1386,20 +1389,20 @@ impl Term for PosixTerminal {
     type Writer = PosixRenderer;
 
     fn new(config: &Config) -> Result<Self> {
-        let (tty_in, is_in_a_tty, tty_out, is_out_a_tty, close_on_drop) =
+        let (tty_in, is_in_a_tty, tty_out, is_out_a_tty, owned_tty) =
             if config.behavior() == Behavior::PreferTerm {
                 let tty = OpenOptions::new().read(true).write(true).open("/dev/tty");
                 if let Ok(tty) = tty {
-                    let fd = AltFd(tty.into_raw_fd());
+                    let fd = AltFd(tty.as_raw_fd());
                     let is_a_tty = is_a_tty(fd); // TODO: useless ?
-                    (fd, is_a_tty, fd, is_a_tty, true)
+                    (fd, is_a_tty, fd, is_a_tty, Some(Arc::new(tty)))
                 } else {
                     let (i, o) = (AltFd(STDIN_FILENO), AltFd(STDOUT_FILENO));
-                    (i, is_a_tty(i), o, is_a_tty(o), false)
+                    (i, is_a_tty(i), o, is_a_tty(o), None)
                 }
             } else {
                 let (i, o) = (AltFd(STDIN_FILENO), AltFd(STDOUT_FILENO));
-                (i, is_a_tty(i), o, is_a_tty(o), false)
+                (i, is_a_tty(i), o, is_a_tty(o), None)
             };
         let unsupported = super::is_unsupported_term();
         Ok(Self {
@@ -1408,7 +1411,7 @@ impl Term for PosixTerminal {
             is_in_a_tty,
             tty_out,
             is_out_a_tty,
-            close_on_drop,
+            owned_tty,
             raw_mode: Arc::new(AtomicBool::new(false)),
             pipe_reader: None,
             pipe_writer: None,
@@ -1490,7 +1493,7 @@ impl Term for PosixTerminal {
             key_map,
             self.pipe_reader.clone(),
             #[cfg(target_os = "macos")]
-            self.close_on_drop,
+            self.owned_tty.is_some(),
         ))
     }
 
@@ -1517,6 +1520,7 @@ impl Term for PosixTerminal {
                 writer: writer.clone(),
                 raw_mode: self.raw_mode.clone(),
                 tty_out: self.tty_out,
+                _owned_tty: self.owned_tty.clone(),
             });
         }
         if self.unsupported || !self.is_input_tty() || !self.is_output_tty() {
@@ -1532,6 +1536,7 @@ impl Term for PosixTerminal {
             writer,
             raw_mode: self.raw_mode.clone(),
             tty_out: self.tty_out,
+            _owned_tty: self.owned_tty.clone(),
         })
     }
 
@@ -1544,21 +1549,12 @@ impl Term for PosixTerminal {
     }
 }
 
-#[expect(unused_must_use)]
-impl Drop for PosixTerminal {
-    fn drop(&mut self) {
-        if self.close_on_drop {
-            close(self.tty_in);
-            debug_assert_eq!(self.tty_in, self.tty_out);
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct ExternalPrinter {
     writer: PipeWriter,
     raw_mode: Arc<AtomicBool>,
     tty_out: AltFd,
+    _owned_tty: Option<Arc<File>>,
 }
 
 impl super::ExternalPrinter for ExternalPrinter {
@@ -1805,5 +1801,53 @@ mod test {
             "\r\u{1b}[K> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\u{1b}[1C",
             out.buffer
         );
+    }
+
+    #[test]
+    fn test_external_printer_after_terminal_drop() {
+        use std::fs;
+        use std::os::fd::AsRawFd as _;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use tempfile::NamedTempFile;
+
+        use crate::tty::{ExternalPrinter as _, Term as _};
+
+        let target = NamedTempFile::new().unwrap();
+        let (target_file, target_path) = target.into_parts();
+        let owned = Arc::new(target_file);
+        let weak_owned = Arc::downgrade(&owned);
+        let raw_fd = owned.as_raw_fd();
+
+        let mut term = PosixTerminal {
+            unsupported: false,
+            tty_in: AltFd(raw_fd),
+            is_in_a_tty: true,
+            tty_out: AltFd(raw_fd),
+            is_out_a_tty: true,
+            owned_tty: Some(owned),
+            raw_mode: Arc::new(AtomicBool::new(false)),
+            pipe_reader: None,
+            pipe_writer: None,
+        };
+
+        let mut printer1 = term.create_external_printer().unwrap();
+        let mut printer2 = term.create_external_printer().unwrap();
+        drop(term);
+
+        let other = NamedTempFile::new().unwrap();
+        assert_ne!(other.as_file().as_raw_fd(), raw_fd);
+
+        printer1.print("hello\n".into()).unwrap();
+        drop(printer1);
+        printer2.print("world\n".into()).unwrap();
+
+        assert_eq!(fs::read_to_string(other.path()).unwrap(), "");
+        assert_eq!(fs::read_to_string(&target_path).unwrap(), "hello\nworld\n");
+
+        assert!(weak_owned.upgrade().is_some());
+        drop(printer2);
+        assert!(weak_owned.upgrade().is_none());
     }
 }
